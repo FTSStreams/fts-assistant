@@ -327,7 +327,7 @@ class Milestones(commands.Cog):
                     continue
                 logger.info(f"[Milestones] Processing tip for {username} - {milestone['tier']} (month={month}, year={year})")
                 bot_user_id = os.getenv("ROOBET_USER_ID")
-                tip_response = await send_tip(bot_user_id, username, user_id, milestone["tip"])
+                tip_response = await send_tip(bot_user_id, username, user_id, milestone["tip"], show_in_chat=False)
                 if tip_response.get("success"):
                     milestone_saved = save_tip(user_id, milestone["tier"], month, year)
                     if milestone_saved:
