@@ -182,9 +182,33 @@ def save_tip(user_id, tier, month, year, tipped_at=None):
             logger.info(f"Successfully inserted tip: user_id={user_id}, tier={tier}, month={month}, year={year}")
             return True
     except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         logger.error(f"Error saving tip to database: {e}")
         logger.error(f"Failed tip details: user_id={user_id}, tier={tier}, month={month}, year={year}")
         return False
+    finally:
+        release_db_connection(conn)
+
+def milestone_tip_exists(user_id, tier, month, year):
+    """Check if a milestone tip is already recorded.
+
+    Returns True if it exists, False if it does not, and None if the check
+    failed (callers should treat None as "do not send" to avoid double payouts).
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM milestonetips WHERE user_id = %s AND tier = %s AND month = %s AND year = %s LIMIT 1;",
+                (user_id, tier, month, year)
+            )
+            return cur.fetchone() is not None
+    except Exception as e:
+        logger.error(f"Error checking existing milestone tip for user {user_id}, tier {tier}, month {month}, year {year}: {e}")
+        return None
     finally:
         release_db_connection(conn)
 

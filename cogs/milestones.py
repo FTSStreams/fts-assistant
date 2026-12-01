@@ -2,7 +2,7 @@ import discord
 from discord.ext import commands, tasks
 from discord import app_commands
 from utils import send_tip, get_current_month_range
-from db import get_db_connection, release_db_connection, save_tip_log, load_sent_tips, save_tip, get_leaderboard_message_id, save_leaderboard_message_id, get_setting_value, credit_finder_fee
+from db import get_db_connection, release_db_connection, save_tip_log, load_sent_tips, save_tip, milestone_tip_exists, get_leaderboard_message_id, save_leaderboard_message_id, get_setting_value, credit_finder_fee
 import os
 import logging
 from datetime import datetime
@@ -81,6 +81,10 @@ class Milestones(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.tip_queue = asyncio.Queue()
+        # Keys (user_id, tier, month, year) queued but not yet processed.
+        # Persists across check cycles so a backlogged queue is never re-queued
+        # (the cause of the 2026-12-01 duplicate payout incident).
+        self.pending_tip_keys = set()
         
         # Initialize month/year state tracking
         now = datetime.now(dt.UTC)
@@ -199,6 +203,9 @@ class Milestones(commands.Cog):
 
             if uid_match or username_match:
                 removed_count += 1
+                # Keep the pending-key set in sync with the purged queue
+                if isinstance(item, tuple) and len(item) >= 5 and isinstance(item[2], dict):
+                    self.pending_tip_keys.discard((item[0], item[2].get("tier"), item[3], item[4]))
             else:
                 kept_items.append(item)
 
@@ -299,12 +306,24 @@ class Milestones(commands.Cog):
                 await asyncio.sleep(5)
                 continue
             
+            pending_key = None
             try:
                 user_id, username, milestone, month, year = await self.tip_queue.get()
+                pending_key = (user_id, milestone["tier"], month, year)
                 if self.is_user_blocked_from_milestones(user_id, username):
                     logger.info(
                         f"[Milestones] Skipping blocked user {username} ({user_id}) for {milestone['tier']}"
                     )
+                    continue
+                # Final safeguard: re-check the database right before sending money.
+                # If the tip is already recorded (or the check failed), skip the send
+                # so a stale/duplicate queue entry can never cause a double payout.
+                already_sent = milestone_tip_exists(user_id, milestone["tier"], month, year)
+                if already_sent is not False:
+                    if already_sent:
+                        logger.warning(f"[Milestones] Skipping already-paid milestone {milestone['tier']} for {username} ({user_id})")
+                    else:
+                        logger.error(f"[Milestones] Could not verify payout status for {username} - {milestone['tier']}; skipping to avoid double payment (will retry next cycle)")
                     continue
                 logger.info(f"[Milestones] Processing tip for {username} - {milestone['tier']} (month={month}, year={year})")
                 bot_user_id = os.getenv("ROOBET_USER_ID")
@@ -326,7 +345,9 @@ class Milestones(commands.Cog):
             except Exception as e:
                 logger.error(f"Error processing tip queue item: {e}")
             finally:
-                # Always call task_done() after get(), even if there was an error
+                # Always release the pending key and call task_done() after get()
+                if pending_key is not None:
+                    self.pending_tip_keys.discard(pending_key)
                 self.tip_queue.task_done()
 
     @tasks.loop(minutes=10)
@@ -362,7 +383,9 @@ class Milestones(commands.Cog):
         weighted_wager_data = cached_data.get('weighted_wager', [])
         logger.info(f"[Milestones] Checking {len(weighted_wager_data)} users for milestones")
         
-        # Track what we're queuing in this cycle to prevent duplicates
+        # Track what we're queuing in this cycle to prevent duplicates.
+        # self.pending_tip_keys persists across cycles so milestones still
+        # sitting in the queue from a previous cycle are never queued again.
         queued_this_cycle = set()
         
         for entry in weighted_wager_data:
@@ -378,13 +401,17 @@ class Milestones(commands.Cog):
                 tier = milestone["tier"]
                 threshold = milestone["threshold"]
                 milestone_key = (user_id, tier)
+                pending_key = (user_id, tier, month, year)
                 
-                # Check both database and this cycle's queue to prevent duplicates
+                # Check the database, this cycle's queue, and anything still
+                # pending in the tip queue from earlier cycles
                 if (weighted_wagered >= threshold and 
                     milestone_key not in sent_tips and 
-                    milestone_key not in queued_this_cycle):
+                    milestone_key not in queued_this_cycle and 
+                    pending_key not in self.pending_tip_keys):
                     
                     logger.info(f"[Milestones] Queuing milestone {tier} for {username} (${weighted_wagered:,.2f})")
+                    self.pending_tip_keys.add(pending_key)
                     await self.tip_queue.put((user_id, username, milestone, month, year))
                     queued_this_cycle.add(milestone_key)
 
